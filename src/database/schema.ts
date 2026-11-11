@@ -49,11 +49,9 @@ export async function initDatabase(): Promise<SQLite.SQLiteDatabase> {
     dbLog('База данных инициализирована');
     return db;
   } catch (error) {
-    // Не оставляем «висящее» соединение после неудачной инициализации.
     try {
       await db?.closeAsync();
     } catch {
-      /* игнорируем — исходная ошибка важнее */
     }
     if (error instanceof DatabaseError) throw error;
     throw toDatabaseError(error, 'INIT', 'Ошибка инициализации базы данных');

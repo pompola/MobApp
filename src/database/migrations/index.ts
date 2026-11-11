@@ -7,10 +7,7 @@ export interface Migration {
   up: (db: SQLiteDatabase) => Promise<void>;
 }
 
-/**
- * Список миграций. Версии идут строго по возрастанию.
- * Чтобы изменить схему, добавьте новую миграцию в конец — существующие не правьте.
- */
+/* Список миграций. Версии идут строго по возрастанию.*/
 export const migrations: Migration[] = [
   {
     version: 1,
