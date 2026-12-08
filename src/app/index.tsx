@@ -1,14 +1,19 @@
 
+import * as Location from 'expo-location';
 import { router } from 'expo-router';
 import { useEffect, useRef, useState } from 'react';
 import { Alert, StyleSheet, Text, View } from 'react-native';
 import { WebView, WebViewMessageEvent } from 'react-native-webview';
-import { useDatabase } from '../context/DatabaseContext';
-import type { Marker } from '../types';
 
+import { useDatabase } from '../context/DatabaseContext';
+import { calculateDistance } from '../services/distance';
+import { LocationConfig } from '../services/locationConfig';
+import { notificationManager } from '../services/notifications';
+import type { Marker } from '../types';
 
 const INITIAL_LATITUDE = 58.010455;
 const INITIAL_LONGITUDE = 56.229443;
+const NOTIFICATION_RADIUS = 100;
 
 const html = `
 <!DOCTYPE html>
@@ -48,6 +53,8 @@ const html = `
 
     const markersLayer = L.layerGroup().addTo(map);
 
+    let userMarker = null;
+
     window.updateMarkers = function(markers) {
       markersLayer.clearLayers();
 
@@ -59,7 +66,11 @@ const html = `
           iconAnchor: [16, 41],
           popupAnchor: [0, -38]
         });
-        const marker = L.marker([item.latitude, item.longitude], { icon: redPin }).addTo(markersLayer);
+
+        const marker = L.marker(
+          [item.latitude, item.longitude],
+          { icon: redPin }
+        ).addTo(markersLayer);
 
         marker.bindPopup(item.name || 'Место на карте');
 
@@ -74,6 +85,24 @@ const html = `
       });
     };
 
+    window.updateUserLocation = function(latitude, longitude) {
+      const position = [latitude, longitude];
+
+      if (userMarker) {
+        userMarker.setLatLng(position);
+      } else {
+        userMarker = L.circleMarker(position, {
+          radius: 9,
+          color: '#ffffff',
+          weight: 3,
+          fillColor: '#2563eb',
+          fillOpacity: 1
+        }).addTo(map);
+
+        userMarker.bindPopup('Моё местоположение');
+      }
+    };
+
     map.on('contextmenu', function(event) {
       window.ReactNativeWebView.postMessage(
         JSON.stringify({
@@ -84,7 +113,6 @@ const html = `
       );
     });
 
-    // Обработка длительного нажатия на мобильных устройствах.
     let pressTimer = null;
     let pressPosition = null;
 
@@ -122,31 +150,53 @@ const html = `
 </html>
 `;
 
+type UserCoordinates = {
+  latitude: number;
+  longitude: number;
+};
+
 export default function MapScreen() {
   const { getMarkers, addMarker, revision } = useDatabase();
+
   const webViewRef = useRef<WebView>(null);
+  const markersRef = useRef<Marker[]>([]);
+
   const [markers, setMarkers] = useState<Marker[]>([]);
   const [webReady, setWebReady] = useState(false);
   const [mapError, setMapError] = useState(false);
+  const [userLocation, setUserLocation] =
+    useState<UserCoordinates | null>(null);
+  const [locationStatus, setLocationStatus] = useState('Определение местоположения...');
 
-  // Загружаем маркеры из БД при открытии экрана и после любых изменений данных.
+  markersRef.current = markers;
+
+  // Загружаем метки из SQLite.
   useEffect(() => {
     let cancelled = false;
+
     getMarkers()
       .then((rows) => {
-        if (!cancelled) setMarkers(rows);
+        if (!cancelled) {
+          setMarkers(rows);
+        }
       })
       .catch((error) => {
         console.error('Не удалось загрузить маркеры:', error);
+
         if (!cancelled) {
-          Alert.alert('Ошибка базы данных', 'Не удалось загрузить сохранённые места.');
+          Alert.alert(
+            'Ошибка базы данных',
+            'Не удалось загрузить сохранённые места.'
+          );
         }
       });
+
     return () => {
       cancelled = true;
     };
   }, [getMarkers, revision]);
 
+  // Передаём сохранённые метки на карту.
   useEffect(() => {
     if (!webReady) return;
 
@@ -157,13 +207,120 @@ export default function MapScreen() {
       name: marker.name,
     }));
 
-    const script = `
+    webViewRef.current?.injectJavaScript(`
       window.updateMarkers(${JSON.stringify(mapMarkers)});
       true;
-    `;
-
-    webViewRef.current?.injectJavaScript(script);
+    `);
   }, [markers, webReady]);
+
+  // Отображаем текущее местоположение на карте.
+  useEffect(() => {
+    if (!webReady || !userLocation) return;
+
+    webViewRef.current?.injectJavaScript(`
+      window.updateUserLocation(
+        ${userLocation.latitude},
+        ${userLocation.longitude}
+      );
+      true;
+    `);
+  }, [userLocation, webReady]);
+
+  // Получаем GPS-координаты и проверяем расстояние до меток.
+  useEffect(() => {
+    let cancelled = false;
+    let subscription: Location.LocationSubscription | null = null;
+
+    const startLocationTracking = async () => {
+      try {
+        const servicesEnabled = await Location.hasServicesEnabledAsync();
+
+        if (!servicesEnabled) {
+          setLocationStatus('GPS отключён');
+          Alert.alert(
+            'Геолокация отключена',
+            'Включи геолокацию на телефоне, чтобы приложение могло определять твоё местоположение.'
+          );
+          return;
+        }
+
+        const permission = await Location.requestForegroundPermissionsAsync();
+
+        if (permission.status !== 'granted') {
+          setLocationStatus('Нет доступа к геолокации');
+          Alert.alert(
+            'Нет разрешения',
+            'Разреши приложению доступ к местоположению в настройках телефона.'
+          );
+          return;
+        }
+
+        let notificationsAllowed = false;
+
+        try {
+          notificationsAllowed =
+            await notificationManager.requestPermissions();
+        } catch (error) {
+          console.warn('Не удалось получить разрешение на уведомления:', error);
+        }
+
+        subscription = await Location.watchPositionAsync(
+          LocationConfig,
+          (position) => {
+            if (cancelled) return;
+
+            const currentPosition = {
+              latitude: position.coords.latitude,
+              longitude: position.coords.longitude,
+            };
+
+            setUserLocation(currentPosition);
+            setLocationStatus('Геолокация активна');
+
+            if (!notificationsAllowed) return;
+
+            const savedMarkers = markersRef.current;
+
+            savedMarkers.forEach((marker) => {
+              const distance = calculateDistance(
+                currentPosition.latitude,
+                currentPosition.longitude,
+                marker.latitude,
+                marker.longitude
+              );
+
+              if (distance <= NOTIFICATION_RADIUS) {
+                notificationManager.showNotification(marker).catch((error) => {
+                  console.error('Ошибка отправки уведомления:', error);
+                });
+              } else {
+                notificationManager.removeNotification(marker.id).catch((error) => {
+                  console.error('Ошибка удаления уведомления:', error);
+                });
+              }
+            });
+          }
+        );
+      } catch (error) {
+        console.error('Ошибка отслеживания местоположения:', error);
+
+        if (!cancelled) {
+          setLocationStatus('Ошибка определения GPS');
+          Alert.alert(
+            'Ошибка геолокации',
+            'Не удалось получить местоположение телефона.'
+          );
+        }
+      }
+    };
+
+    startLocationTracking();
+
+    return () => {
+      cancelled = true;
+      subscription?.remove();
+    };
+  }, []);
 
   const handleMessage = async (event: WebViewMessageEvent) => {
     try {
@@ -176,17 +333,23 @@ export default function MapScreen() {
       if (message.type === 'addMarker') {
         try {
           await addMarker(message.latitude, message.longitude);
+
           Alert.alert(
             'Место добавлено',
             'Нажми на метку, чтобы изменить название или удалить место.'
           );
         } catch {
-          Alert.alert('Ошибка', 'Не удалось сохранить место. Попробуй ещё раз.');
+          Alert.alert(
+            'Ошибка',
+            'Не удалось сохранить место. Попробуй ещё раз.'
+          );
         }
       }
 
       if (message.type === 'openMarker') {
-        const marker = markers.find((item) => item.id === message.id);
+        const marker = markersRef.current.find(
+          (item) => item.id === message.id
+        );
 
         if (marker) {
           router.push({
@@ -220,11 +383,17 @@ export default function MapScreen() {
 
       <View style={styles.header}>
         <Text style={styles.title}>Моя карта мест</Text>
+
         <Text style={styles.hint}>
           Нажми и удерживай место на карте, чтобы добавить метку
         </Text>
+
         <Text style={styles.count}>
           Добавлено мест: {markers.length}
+        </Text>
+
+        <Text style={styles.locationStatus}>
+          {locationStatus}
         </Text>
       </View>
 
@@ -269,6 +438,11 @@ const styles = StyleSheet.create({
   count: {
     marginTop: 8,
     fontWeight: '600',
+  },
+  locationStatus: {
+    marginTop: 6,
+    fontSize: 13,
+    color: '#2563eb',
   },
   error: {
     position: 'absolute',
